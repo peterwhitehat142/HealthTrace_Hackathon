@@ -1,0 +1,41 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-dark: #ffffff;
+  --bg-panel: #f8f9fa;
+}
+
+body {
+  background-color: var(--bg-dark);
+  color: #1f2937;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Roboto", "Oxygen", "Ubuntu", "Cantarell", "Fira Sans", "Droid Sans", "Helvetica Neue", sans-serif;
+  font-weight: 500;
+  letter-spacing: -0.5px;
+}
+
+/* Blinking RED zone animation */
+@keyframes blink-red {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.7); }
+  50%       { opacity: 0.8; box-shadow: 0 0 0 10px rgba(220, 38, 38, 0); }
+}
+
+.zone-red-pulse {
+  animation: blink-red 1.2s ease-in-out infinite;
+  border: 2px solid #dc2626;
+}
+
+.tier-RED    { color: #ef4444; }
+.tier-AMBER  { color: #f59e0b; }
+.tier-YELLOW { color: #eab308; }
+.tier-GREEN  { color: #22c55e; }
+
+.bg-tier-RED    { background-color: rgba(239, 68, 68, 0.15); }
+.bg-tier-AMBER  { background-color: rgba(245, 158, 11, 0.15); }
+.bg-tier-YELLOW { background-color: rgba(234, 179, 8, 0.15); }
+.bg-tier-GREEN  { background-color: rgba(34, 197, 94, 0.15); }
+
+.scrollbar-thin::-webkit-scrollbar { width: 4px; }
+.scrollbar-thin::-webkit-scrollbar-track { background: #f3f4f6; }
+.scrollbar-thin::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 2px; }
