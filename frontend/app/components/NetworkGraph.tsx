@@ -55,6 +55,7 @@ interface NetworkGraphProps {
   r0_seed: string;
   r0_hop1: number;
   r0_hop2: number;
+  spikedUsers?: Set<string>;
 }
 
 const TIER_COLOR: Record<string, string> = {
@@ -126,31 +127,55 @@ const CY_STYLE = [
   {
     selector: 'edge',
     style: {
-      'width':               'data(edgeWidth)',
-      'line-color':          'data(edgeColor)',
-      'opacity':             0.7,
-      'curve-style':         'bezier',
-      'transition-property': 'opacity, line-color, width',
-      'transition-duration': '150ms',
+      'width':                'data(edgeWidth)',
+      'line-color':           'data(edgeColor)',
+      'opacity':              0.75,
+      'curve-style':          'bezier',
+      // Directed arrow — shows contact direction (source → target)
+      'target-arrow-shape':   'triangle',
+      'target-arrow-color':   'data(edgeColor)',
+      'arrow-scale':          1.3,
+      'transition-property':  'opacity, line-color, width',
+      'transition-duration':  '150ms',
     },
   },
   { selector: 'node.highlighted', style: { 'border-color': '#3b82f6', 'border-width': 6, 'opacity': 1, 'z-index': 10 } },
   { selector: 'node.dimmed',      style: { 'opacity': 0.1 } },
-  { selector: 'edge.highlighted', style: { 'line-color': '#3b82f6', 'width': 4, 'opacity': 1, 'z-index': 10 } },
-  { selector: 'edge.dimmed',      style: { 'opacity': 0.04 } },
-  { selector: 'node.hovered',     style: { 'border-color': '#ffffff', 'border-width': 4, 'opacity': 1 } },
-  { selector: 'edge.hovered',     style: { 'line-color': '#1d4ed8', 'width': 5, 'opacity': 1 } },
+  {
+    selector: 'edge.highlighted',
+    style: {
+      'line-color':         '#3b82f6',
+      'target-arrow-color': '#3b82f6',
+      'width':              4,
+      'opacity':            1,
+      'z-index':            10,
+    },
+  },
+  { selector: 'edge.dimmed',  style: { 'opacity': 0.04 } },
+  { selector: 'node.hovered', style: { 'border-color': '#ffffff', 'border-width': 4, 'opacity': 1 } },
+  {
+    selector: 'edge.hovered',
+    style: {
+      'line-color':         '#1d4ed8',
+      'target-arrow-color': '#1d4ed8',
+      'width':              5,
+      'opacity':            1,
+      'arrow-scale':        1.6,
+    },
+  },
 ];
 
 export function NetworkGraph({
   nodes, edges, users, isLive,
   superspreaders, r0_seed, r0_hop1, r0_hop2,
+  spikedUsers,
 }: NetworkGraphProps) {
-  const cyRef           = useRef<any>(null);
-  const containerRef    = useRef<HTMLDivElement>(null);
-  const usersRef        = useRef(users);
+  const cyRef              = useRef<any>(null);
+  const containerRef       = useRef<HTMLDivElement>(null);
+  const usersRef           = useRef(users);
   const superspreadsersRef = useRef(superspreaders);
-  useEffect(() => { usersRef.current = users; },            [users]);
+  const prevSpikedRef      = useRef<Set<string>>(new Set());
+  useEffect(() => { usersRef.current = users; },                    [users]);
   useEffect(() => { superspreadsersRef.current = superspreaders; }, [superspreaders]);
 
   const [selectedUser, setSelectedUser] = useState<UserDetail | null>(null);
@@ -379,6 +404,50 @@ export function NetworkGraph({
     }
   }, [llmResult]);
 
+  // ── Vitals spike animation (node grows + flashes red) ───────────────────────
+  useEffect(() => {
+    const cy = cyRef.current;
+    if (!cy || !spikedUsers || spikedUsers.size === 0) return;
+
+    // Only animate users who just appeared in the set
+    const newlySpike = [...spikedUsers].filter((uid) => !prevSpikedRef.current.has(uid));
+    prevSpikedRef.current = new Set(spikedUsers);
+
+    newlySpike.forEach((userId) => {
+      const node = cy.getElementById(userId);
+      if (!node || node.length === 0) return;
+
+      const origSize        = node.data('size')        ?? 28;
+      const origColor       = node.data('color')       ?? '#16a34a';
+      const origBorderColor = node.data('borderColor') ?? 'rgba(255,255,255,0.6)';
+      const origBorderWidth = node.data('borderWidth') ?? 2;
+
+      node
+        .animate({
+          style: {
+            'background-color': '#ef4444',
+            'border-color':     '#fbbf24',
+            'width':            origSize * 1.9,
+            'height':           origSize * 1.9,
+            'border-width':     5,
+          },
+          duration: 380,
+          easing:   'ease-out',
+        })
+        .animate({
+          style: {
+            'background-color': origColor,
+            'border-color':     origBorderColor,
+            'width':            origSize,
+            'height':           origSize,
+            'border-width':     origBorderWidth,
+          },
+          duration: 850,
+          easing:   'ease-in',
+        });
+    });
+  }, [spikedUsers]);
+
   const handleQuery = useCallback(async () => {
     if (!question.trim() || isQuerying) return;
     setIsQuerying(true);
@@ -447,10 +516,15 @@ export function NetworkGraph({
             Hover nodes/edges for metrics · Click to pin detail · Ask AI to highlight a subgraph
           </p>
         </div>
-        {isLive && (
+        {isLive ? (
           <div className="flex items-center gap-2">
-            <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse" />
-            <span className="text-xs font-medium text-green-600">Live</span>
+            <div className="w-2 h-2 bg-red-500 rounded-full animate-pulse" />
+            <span className="text-xs font-bold text-red-600">LIVE — simulation running</span>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2">
+            <div className="w-2 h-2 bg-gray-400 rounded-full" />
+            <span className="text-xs font-medium text-gray-500">SNAPSHOT</span>
           </div>
         )}
       </div>
@@ -490,10 +564,16 @@ export function NetworkGraph({
               <div className="flex items-center gap-2 border-l border-gray-200 pl-2">
                 {Object.entries(PROX_EDGE_COLOR).map(([prox, color]) => (
                   <div key={prox} className="flex items-center gap-1">
-                    <div className="w-5 h-0.5 rounded" style={{ backgroundColor: color }} />
+                    <svg width="20" height="10" className="flex-shrink-0">
+                      <line x1="0" y1="5" x2="14" y2="5" stroke={color} strokeWidth="2" />
+                      <polygon points="14,2 20,5 14,8" fill={color} />
+                    </svg>
                     <span className="text-[10px] text-gray-500">{prox}</span>
                   </div>
                 ))}
+                <span className="text-[10px] text-gray-400 border-l border-gray-200 pl-2">
+                  Arrow = contact direction
+                </span>
               </div>
             </div>
             <div className="ml-auto flex gap-2">
@@ -698,7 +778,7 @@ export function NetworkGraph({
                             >
                               <div className="flex items-center justify-between mb-1">
                                 <span className="font-mono font-bold text-gray-800">
-                                  {e.source} ↔ {e.target}
+                                  {e.source} → {e.target}
                                 </span>
                                 <span
                                   className="px-1.5 py-0.5 rounded font-bold text-white text-[9px]"
@@ -842,7 +922,7 @@ function EdgeTooltip({ data }: { data: Record<string, any> }) {
     <div className="bg-white border border-gray-200 rounded-xl shadow-xl p-3 min-w-[200px]">
       <div className="flex items-center justify-between mb-2">
         <span className="font-mono text-[11px] font-bold text-gray-900">
-          {data.source} ↔ {data.target}
+          {data.source} → {data.target}
         </span>
       </div>
       <div
@@ -857,7 +937,7 @@ function EdgeTooltip({ data }: { data: Record<string, any> }) {
         <Row label="Shared contacts" value={data.shared_contacts ?? '—'} />
       </div>
       <div className="mt-2 text-[9px] text-gray-400">
-        RSSI closer to 0 = physically closer
+        Arrow shows direction of contact · RSSI closer to 0 = physically closer
       </div>
     </div>
   );
