@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback, useRef } from "react";
+import Link from "next/link";
 import axios from "axios";
 import dynamic from "next/dynamic";
 import SystemOverview  from "./components/SystemOverview";
@@ -224,6 +225,17 @@ export default function Dashboard() {
               Stream
             </div>
           )}
+
+          {/* Device Simulator link */}
+          <Link
+            href="/simulator"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 hover:bg-blue-100 border border-blue-200 text-blue-700 text-xs rounded-lg transition-colors font-semibold"
+          >
+            <svg className="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 24 24">
+              <path d="M17 1H7c-1.1 0-2 .9-2 2v18c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-2-2-2zm-5 20c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1zm5-4H7V4h10v13z"/>
+            </svg>
+            Device Sim
+          </Link>
 
           <button
             onClick={fetchAll}

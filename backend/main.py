@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Body
 from fastapi.middleware.cors import CORSMiddleware
 
 load_dotenv()
@@ -32,6 +32,12 @@ from schemas import (
 
 # ── Global intelligence cache ─────────────────────────────────────────────────
 _intel: dict[str, Any] = {}
+
+# Shared live simulation state — seeded at startup, mutated by device pings and tick events
+_sim_state: dict[str, Any] = {}
+
+# Active /ws/live WebSocket connections — receives broadcasts from device pings and sim ticks
+_active_ws: list[WebSocket] = []
 
 
 def _build_intel():
@@ -71,9 +77,111 @@ def _build_intel():
     _intel["loaded_at"] = datetime.now(timezone.utc).isoformat()
 
 
+def _init_sim_state() -> None:
+    """Seed the global simulation state from the intelligence cache."""
+    real_net = _intel["zones"]["network"]
+    exp_df   = _intel["exposure"]["user_profiles"]
+    vit_df   = _intel["vitals"]["device_profiles"]
+
+    nodes: list[dict] = [
+        {
+            "user_id":          n["user_id"],
+            "risk_tier":        n.get("risk_tier", "LOW"),
+            "is_superspreader": bool(n.get("is_superspreader", False)),
+        }
+        for n in real_net["nodes"]
+    ]
+    edges: list[dict] = [
+        {
+            "source":          e["source"],
+            "target":          e["target"],
+            "weight":          int(e["weight"]),
+            "proximity":       e.get("proximity", "close"),
+            "rssi_avg":        float(e["rssi_avg"]) if e.get("rssi_avg") is not None else None,
+            "shared_contacts": int(e.get("shared_contacts", 0)),
+        }
+        for e in real_net["edges"]
+    ]
+    users: list[dict] = []
+    for _, row in exp_df.iterrows():
+        lat = row.get("latitude")
+        lon = row.get("longitude")
+        users.append({
+            "user_id":          str(row["user_id"]),
+            "exposure_score":   _safe_float(row.get("exposure_score", 0)),
+            "daily_exposure":   _safe_float(row.get("daily_exposure", 0)),
+            "total_detections": _safe_int(row.get("total_detections", 0)),
+            "close_contacts":   _safe_int(row.get("close_contacts", 0)),
+            "active_days":      _safe_int(row.get("active_days", 0)),
+            "total_pings":      _safe_int(row.get("total_pings", 0)),
+            "anomaly_flag":     _safe_int(row.get("anomaly_flag", 1)),
+            "anomaly_score":    _safe_float(row.get("anomaly_score", 0)),
+            "risk_tier":        str(row.get("risk_tier", "LOW")),
+            "geo4":             str(row["geo4"]) if row.get("geo4") else None,
+            "latitude":         _safe_float(lat) if (lat == lat) else None,
+            "longitude":        _safe_float(lon) if (lon == lon) else None,
+        })
+    vitals: list[dict] = []
+    for _, row in vit_df.iterrows():
+        vitals.append({
+            "device_id":          str(row["device_id"]),
+            "avg_temp":           _safe_float(row.get("avg_temp", 0)),
+            "max_temp":           _safe_float(row.get("max_temp", 0)),
+            "avg_hr":             _safe_float(row.get("avg_hr", 0)),
+            "max_hr":             _safe_float(row.get("max_hr", 0)),
+            "fever_count":        _safe_int(row.get("fever_count", 0)),
+            "high_hr_count":      _safe_int(row.get("high_hr_count", 0)),
+            "dual_anomaly_count": _safe_int(row.get("dual_anomaly_count", 0)),
+            "lof_anomaly_count":  _safe_int(row.get("lof_anomaly_count", 0)),
+            "cluster_label":      _safe_int(row.get("cluster_label", 1)),
+            "cluster_name":       str(row.get("cluster_name", "Normal Profile")),
+            "battery_avg":        _safe_float(row.get("battery_avg", 0)),
+            "geo4":               str(row["geo4"]) if row.get("geo4") else None,
+            "alert":              bool(row.get("alert", False)),
+            "alert_severity":     str(row["alert_severity"]) if row.get("alert_severity") else None,
+            "recommended_action": str(row["recommended_action"]) if row.get("recommended_action") else None,
+        })
+    all_alerts: list[dict] = [
+        dict(a) for a in (
+            _intel["exposure"]["user_alerts"]
+            + _intel["vitals"]["vitals_alerts"]
+            + _intel["zones"]["zone_alerts"]
+        )
+    ]
+    _sim_state.update({
+        "nodes":         nodes,
+        "edges":         edges,
+        "users":         users,
+        "vitals":        vitals,
+        "alerts":        all_alerts,
+        "anomaly_count": int(_intel["eval"]["isolation_forest_anomaly_count"]),
+        "risk_count":    int(exp_df["risk_tier"].isin(["HIGH", "CRITICAL"]).sum()),
+        "alert_count":   len(all_alerts),
+        # Internal helpers — not serialised in WS payloads
+        "_users_map":    {u["user_id"]: u for u in users},
+        "_vitals_map":   {v["device_id"]: v for v in vitals},
+        "_edge_set":     {(e["source"], e["target"]) for e in edges},
+        "_user_ids":     [n["user_id"] for n in nodes],
+    })
+
+
+async def _broadcast(payload: dict) -> None:
+    """Push a payload to every active /ws/live client, pruning dead connections."""
+    dead: list[WebSocket] = []
+    for ws in list(_active_ws):
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        if ws in _active_ws:
+            _active_ws.remove(ws)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _build_intel()
+    _init_sim_state()
     yield
 
 
@@ -345,6 +453,202 @@ def health():
     return {"status": "ok", "loaded_at": _intel.get("loaded_at")}
 
 
+# ── Device Simulator Endpoint ─────────────────────────────────────────────────
+
+@app.post("/api/device/ping")
+async def device_ping(payload: dict = Body(...)):
+    """Receive vitals from the device simulator, analyse them, update live state, and broadcast to all dashboard clients."""
+    dev_user     = str(payload.get("user_id", "WATCH_001"))
+    dev_hr       = float(payload.get("heart_rate", 75))
+    dev_temp     = float(payload.get("temperature", 36.8))
+    dev_spo2     = float(payload.get("spo2", 98))
+    dev_steps    = int(payload.get("steps", 0))
+    dev_battery  = float(payload.get("battery", 80))
+    dev_contacts = [str(c) for c in payload.get("nearby_contacts", [])]
+    dev_geo4     = payload.get("geo4")
+    dev_ts       = datetime.now(timezone.utc).isoformat()
+
+    # ── Inline vitals analysis (mirrors Component 3 thresholds) ──────────────
+    fever        = dev_temp > 37.5
+    high_hr      = dev_hr > 100
+    critical_hr  = dev_hr > 120
+    dual_anomaly = fever and high_hr
+    is_anomaly   = high_hr or dev_temp > 38.5
+
+    dev_tier = (
+        "CRITICAL" if (critical_hr or dev_temp > 39.0) else
+        "HIGH"     if (high_hr or dev_temp >= 38.5)    else
+        "MODERATE" if (dev_hr > 85 or fever)           else
+        "LOW"
+    )
+    cluster = (
+        "Critical Alert Profile"  if dev_tier == "CRITICAL" else
+        "Elevated Risk Profile"   if dev_tier == "HIGH"     else
+        "Moderate Activity Profile" if dev_tier == "MODERATE" else
+        "Normal Profile"
+    )
+    alert_severity = (
+        "CRITICAL" if (critical_hr or dev_temp > 39.0) else
+        "HIGH"     if is_anomaly else
+        "NORMAL"
+    )
+
+    nodes      = _sim_state["nodes"]
+    edges      = _sim_state["edges"]
+    users      = _sim_state["users"]
+    vitals     = _sim_state["vitals"]
+    alerts     = _sim_state["alerts"]
+    users_map  = _sim_state["_users_map"]
+    vitals_map = _sim_state["_vitals_map"]
+    edge_set   = _sim_state["_edge_set"]
+    user_ids   = _sim_state["_user_ids"]
+
+    # ── Register device if new ────────────────────────────────────────────────
+    if dev_user not in {n["user_id"] for n in nodes}:
+        nodes.append({"user_id": dev_user, "risk_tier": dev_tier, "is_superspreader": False})
+        user_ids.append(dev_user)
+        new_u: dict = {
+            "user_id": dev_user, "exposure_score": 0.0, "daily_exposure": 0.0,
+            "total_detections": 0, "close_contacts": len(dev_contacts),
+            "active_days": 1, "total_pings": 1,
+            "anomaly_flag": int(is_anomaly), "anomaly_score": 0.0,
+            "risk_tier": dev_tier, "geo4": dev_geo4, "latitude": None, "longitude": None,
+        }
+        users.append(new_u)
+        users_map[dev_user] = new_u
+        new_v: dict = {
+            "device_id": dev_user,
+            "avg_hr": dev_hr, "max_hr": dev_hr,
+            "avg_temp": dev_temp, "max_temp": dev_temp,
+            "fever_count": int(fever), "high_hr_count": int(high_hr),
+            "dual_anomaly_count": int(dual_anomaly), "lof_anomaly_count": 0,
+            "cluster_label": 0 if is_anomaly else 1,
+            "cluster_name": cluster,
+            "battery_avg": dev_battery, "geo4": dev_geo4,
+            "alert": is_anomaly,
+            "alert_severity": alert_severity if is_anomaly else None,
+            "recommended_action": "Immediate assessment" if critical_hr else ("Monitor wearable" if is_anomaly else None),
+        }
+        vitals.append(new_v)
+        vitals_map[dev_user] = new_v
+        alerts.append({
+            "alert_type": "new_case",
+            "severity": "HIGH" if dev_tier in ("HIGH", "CRITICAL") else "MEDIUM",
+            "entity_id": dev_user, "entity_type": "user",
+            "description": f"[WATCH] New device registered: {dev_user} · Risk: {dev_tier}",
+            "recommended_action": "Begin monitoring", "geo4": dev_geo4,
+        })
+        _sim_state["alert_count"] += 1
+
+    # ── Update existing state ─────────────────────────────────────────────────
+    node = next((n for n in nodes if n["user_id"] == dev_user), None)
+    if node:
+        node["risk_tier"] = dev_tier
+    if dev_user in users_map:
+        u = users_map[dev_user]
+        u["risk_tier"]    = dev_tier
+        u["total_pings"]  = u.get("total_pings", 0) + 1
+        u["anomaly_flag"] = int(is_anomaly)
+        if is_anomaly:
+            u["anomaly_score"] = round(min(1.0, u.get("anomaly_score", 0.0) + 0.05), 3)
+    if dev_user in vitals_map:
+        v = vitals_map[dev_user]
+        v["avg_hr"]            = round(v["avg_hr"]   * 0.7 + dev_hr   * 0.3, 1)
+        v["max_hr"]            = max(v["max_hr"],  dev_hr)
+        v["avg_temp"]          = round(v["avg_temp"] * 0.7 + dev_temp * 0.3, 1)
+        v["max_temp"]          = max(v["max_temp"], dev_temp)
+        v["battery_avg"]       = dev_battery
+        v["cluster_name"]      = cluster
+        v["alert"]             = is_anomaly
+        v["alert_severity"]    = alert_severity if is_anomaly else None
+        v["recommended_action"] = "Immediate assessment" if critical_hr else ("Monitor wearable" if is_anomaly else None)
+        if high_hr:      v["high_hr_count"]     += 1
+        if fever:        v["fever_count"]        += 1
+        if dual_anomaly: v["dual_anomaly_count"] += 1
+
+    # ── Register Bluetooth contact edges ─────────────────────────────────────
+    registered_contacts = 0
+    known_node_ids = {n["user_id"] for n in nodes}
+    for contact_uid in dev_contacts:
+        if contact_uid in known_node_ids:
+            if (dev_user, contact_uid) not in edge_set and (contact_uid, dev_user) not in edge_set:
+                edges.append({
+                    "source": dev_user, "target": contact_uid,
+                    "weight": 5, "proximity": "very close",
+                    "rssi_avg": round(random.uniform(-65.0, -45.0), 1), "shared_contacts": 1,
+                })
+                edge_set.add((dev_user, contact_uid))
+                registered_contacts += 1
+                if contact_uid in users_map:
+                    users_map[contact_uid]["close_contacts"]   = users_map[contact_uid].get("close_contacts", 0) + 1
+                    users_map[contact_uid]["total_detections"] = users_map[contact_uid].get("total_detections", 0) + 1
+
+    # ── Generate alert for anomalous reading ─────────────────────────────────
+    ev_type = "vitals_spike" if is_anomaly else ("contact_detected" if dev_contacts else "risk_update")
+    if is_anomaly:
+        _sim_state["anomaly_count"] += 1
+        alerts.append({
+            "alert_type": "device_vitals",
+            "severity": "CRITICAL" if (critical_hr or dev_temp > 39.0) else "HIGH",
+            "entity_id": dev_user, "entity_type": "user",
+            "description": (
+                f"[WATCH] HR={round(dev_hr)} bpm · Temp={dev_temp:.1f}°C · SpO₂={round(dev_spo2)}%"
+                + (" · Dual anomaly" if dual_anomaly else "")
+            ),
+            "recommended_action": "Immediate clinical assessment required",
+            "geo4": dev_geo4,
+        })
+        _sim_state["alert_count"] += 1
+    if dev_tier in ("HIGH", "CRITICAL"):
+        _sim_state["risk_count"] += 1
+
+    if len(alerts) > 60:
+        _sim_state["alerts"] = alerts[-60:]
+    if len(edges) > 400:
+        removed = edges.pop(0)
+        edge_set.discard((removed["source"], removed["target"]))
+
+    # ── Broadcast analysed state to all connected dashboard clients ───────────
+    ws_payload = {
+        "timestamp": dev_ts,
+        "type":  ev_type,
+        "event": {
+            "user_id":     dev_user,
+            "heart_rate":  round(dev_hr),
+            "temperature": dev_temp,
+            "spo2":        round(dev_spo2),
+            "risk_tier":   dev_tier,
+            "is_anomaly":  is_anomaly,
+            "source":      "device",
+        },
+        "state": {
+            "nodes":         nodes,
+            "edges":         edges,
+            "anomaly_count": _sim_state["anomaly_count"],
+            "risk_count":    _sim_state["risk_count"],
+            "alert_count":   _sim_state["alert_count"],
+            "users":         users,
+            "vitals":        vitals,
+            "alerts":        list(reversed(_sim_state["alerts"][-40:])),
+        },
+    }
+    await _broadcast(ws_payload)
+
+    return {
+        "status":    "analyzed",
+        "device_id": dev_user,
+        "timestamp": dev_ts,
+        "analysis": {
+            "risk_tier":                  dev_tier,
+            "is_anomaly":                 is_anomaly,
+            "dual_anomaly":               dual_anomaly,
+            "alert_severity":             alert_severity,
+            "cluster":                    cluster,
+            "nearby_contacts_registered": registered_contacts,
+        },
+    }
+
+
 # ── WebSocket Streaming ───────────────────────────────────────────────────────
 
 @app.websocket("/ws/stream")
@@ -473,115 +777,59 @@ async def websocket_stream(websocket: WebSocket):
 
 @app.websocket("/ws/live")
 async def websocket_live(websocket: WebSocket):
-    """Live simulation — pushes random outbreak events every 1-3 seconds."""
+    """Live simulation — pushes random outbreak events every 1-3 seconds.
+    Device pings arrive via POST /api/device/ping and are broadcast here immediately."""
     await websocket.accept()
+    _active_ws.append(websocket)
 
-    # Seed mutable state from real intelligence cache
-    real_net = _intel["zones"]["network"]
-    exp_df   = _intel["exposure"]["user_profiles"]
+    # Send current shared state immediately on connect so dashboard populates instantly
+    await websocket.send_json({
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "type":  "init",
+        "event": {},
+        "state": {
+            "nodes":         _sim_state["nodes"],
+            "edges":         _sim_state["edges"],
+            "anomaly_count": _sim_state["anomaly_count"],
+            "risk_count":    _sim_state["risk_count"],
+            "alert_count":   _sim_state["alert_count"],
+            "users":         _sim_state["users"],
+            "vitals":        _sim_state["vitals"],
+            "alerts":        list(reversed(_sim_state["alerts"][-40:])),
+        },
+    })
 
-    sim_nodes: list[dict] = [
-        {
-            "user_id":          n["user_id"],
-            "risk_tier":        n["risk_tier"],
-            "is_superspreader": bool(n.get("is_superspreader", False)),
-        }
-        for n in real_net["nodes"]
-    ]
-    sim_edges: list[dict] = [
-        {
-            "source":          e["source"],
-            "target":          e["target"],
-            "weight":          int(e["weight"]),
-            "proximity":       e.get("proximity", "close"),
-            "rssi_avg":        float(e["rssi_avg"]) if e.get("rssi_avg") is not None else None,
-            "shared_contacts": int(e.get("shared_contacts", 0)),
-        }
-        for e in real_net["edges"]
-    ]
-
-    # Seed full user profiles list (drives UserRiskPanel)
-    sim_users: list[dict] = []
-    for _, row in exp_df.iterrows():
-        lat = row.get("latitude")
-        lon = row.get("longitude")
-        sim_users.append({
-            "user_id":          str(row["user_id"]),
-            "exposure_score":   _safe_float(row.get("exposure_score", 0)),
-            "daily_exposure":   _safe_float(row.get("daily_exposure", 0)),
-            "total_detections": _safe_int(row.get("total_detections", 0)),
-            "close_contacts":   _safe_int(row.get("close_contacts", 0)),
-            "active_days":      _safe_int(row.get("active_days", 0)),
-            "total_pings":      _safe_int(row.get("total_pings", 0)),
-            "anomaly_flag":     _safe_int(row.get("anomaly_flag", 1)),
-            "anomaly_score":    _safe_float(row.get("anomaly_score", 0)),
-            "risk_tier":        str(row.get("risk_tier", "LOW")),
-            "geo4":             str(row["geo4"]) if row.get("geo4") else None,
-            "latitude":         _safe_float(lat) if (lat == lat) else None,
-            "longitude":        _safe_float(lon) if (lon == lon) else None,
-        })
-    sim_users_map: dict[str, dict] = {u["user_id"]: u for u in sim_users}
-
-    # Seed vitals device profiles (drives VitalsMonitor)
-    vit_df = _intel["vitals"]["device_profiles"]
-    sim_vitals: list[dict] = []
-    for _, row in vit_df.iterrows():
-        sim_vitals.append({
-            "device_id":           str(row["device_id"]),
-            "avg_temp":            _safe_float(row.get("avg_temp", 0)),
-            "max_temp":            _safe_float(row.get("max_temp", 0)),
-            "avg_hr":              _safe_float(row.get("avg_hr", 0)),
-            "max_hr":              _safe_float(row.get("max_hr", 0)),
-            "fever_count":         _safe_int(row.get("fever_count", 0)),
-            "high_hr_count":       _safe_int(row.get("high_hr_count", 0)),
-            "dual_anomaly_count":  _safe_int(row.get("dual_anomaly_count", 0)),
-            "lof_anomaly_count":   _safe_int(row.get("lof_anomaly_count", 0)),
-            "cluster_label":       _safe_int(row.get("cluster_label", 1)),
-            "cluster_name":        str(row.get("cluster_name", "Normal Profile")),
-            "battery_avg":         _safe_float(row.get("battery_avg", 0)),
-            "geo4":                str(row["geo4"]) if row.get("geo4") else None,
-            "alert":               bool(row.get("alert", False)),
-            "alert_severity":      str(row["alert_severity"]) if row.get("alert_severity") else None,
-            "recommended_action":  str(row["recommended_action"]) if row.get("recommended_action") else None,
-        })
-    sim_vitals_map: dict[str, dict] = {v["device_id"]: v for v in sim_vitals}
-
-    # Seed alerts list (drives RealTimeFeed + SystemOverview)
-    sim_alerts: list[dict] = [
-        dict(a) for a in (
-            _intel["exposure"]["user_alerts"]
-            + _intel["vitals"]["vitals_alerts"]
-            + _intel["zones"]["zone_alerts"]
-        )
-    ]
-
-    anomaly_count = int(_intel["eval"]["isolation_forest_anomaly_count"])
-    risk_count    = int(exp_df["risk_tier"].isin(["HIGH", "CRITICAL"]).sum())
-    alert_count   = len(sim_alerts)
-
-    user_ids    = [n["user_id"] for n in sim_nodes]
     PROXIMITIES = ["very close", "close", "moderate", "far"]
     RISK_TIERS  = ["LOW", "MODERATE", "HIGH", "CRITICAL"]
-    edge_set    = {(e["source"], e["target"]) for e in sim_edges}
     sim_counter = 0
 
     try:
         while True:
             sim_counter += 1
 
+            # Pull live references — device_ping mutates these same objects
+            nodes      = _sim_state["nodes"]
+            edges      = _sim_state["edges"]
+            users      = _sim_state["users"]
+            vitals     = _sim_state["vitals"]
+            alerts     = _sim_state["alerts"]
+            users_map  = _sim_state["_users_map"]
+            vitals_map = _sim_state["_vitals_map"]
+            edge_set   = _sim_state["_edge_set"]
+            user_ids   = _sim_state["_user_ids"]
+
             event_type = random.choices(
                 ["contact_detected", "vitals_spike", "risk_update", "new_node"],
                 weights=[45, 30, 15, 10],
                 k=1,
             )[0]
-
             event_data: dict = {}
 
             if event_type == "contact_detected" and len(user_ids) >= 2:
                 u1, u2 = random.sample(user_ids, 2)
                 if (u1, u2) not in edge_set and (u2, u1) not in edge_set:
                     prox = random.choices(PROXIMITIES, weights=[15, 40, 30, 15], k=1)[0]
-                    sim_edges.append({
+                    edges.append({
                         "source":          u1,
                         "target":          u2,
                         "weight":          random.randint(1, 20),
@@ -590,25 +838,22 @@ async def websocket_live(websocket: WebSocket):
                         "shared_contacts": random.randint(0, 8),
                     })
                     edge_set.add((u1, u2))
-                    # Update contact counts in user profiles
                     for uid in (u1, u2):
-                        if uid in sim_users_map:
-                            sim_users_map[uid]["close_contacts"] += 1
-                            sim_users_map[uid]["total_detections"] += 1
-                            sim_users_map[uid]["daily_exposure"] = round(
-                                min(sim_users_map[uid]["daily_exposure"] + random.uniform(0.1, 0.5), 24.0), 2
+                        if uid in users_map:
+                            users_map[uid]["close_contacts"]   += 1
+                            users_map[uid]["total_detections"] += 1
+                            users_map[uid]["daily_exposure"]    = round(
+                                min(users_map[uid]["daily_exposure"] + random.uniform(0.1, 0.5), 24.0), 2
                             )
                     sev = "HIGH" if prox in ("very close", "close") else "MEDIUM"
-                    sim_alerts.append({
-                        "alert_type":         "contact_detected",
-                        "severity":           sev,
-                        "entity_id":          u1,
-                        "entity_type":        "user",
-                        "description":        f"New contact: {u1} → {u2} ({prox})",
+                    alerts.append({
+                        "alert_type": "contact_detected", "severity": sev,
+                        "entity_id": u1, "entity_type": "user",
+                        "description": f"New contact: {u1} → {u2} ({prox})",
                         "recommended_action": "Log in contact register",
-                        "geo4":               sim_users_map.get(u1, {}).get("geo4"),
+                        "geo4": users_map.get(u1, {}).get("geo4"),
                     })
-                    alert_count += 1
+                    _sim_state["alert_count"] += 1
                     event_data = {"source": u1, "target": u2, "proximity": prox}
                 else:
                     event_data = {"source": u1, "target": u2, "proximity": "close"}
@@ -617,23 +862,21 @@ async def websocket_live(websocket: WebSocket):
                 user        = random.choice(user_ids)
                 heart_rate  = random.randint(102, 148)
                 temperature = round(random.uniform(37.6, 40.2), 1)
-                node = next((n for n in sim_nodes if n["user_id"] == user), None)
+                node = next((n for n in nodes if n["user_id"] == user), None)
                 if node and node["risk_tier"] in ("LOW", "MODERATE"):
                     idx = RISK_TIERS.index(node["risk_tier"])
                     node["risk_tier"] = RISK_TIERS[min(idx + 1, 3)]
-                # Sync new risk tier into user profile
-                if user in sim_users_map:
-                    sim_users_map[user]["risk_tier"] = node["risk_tier"] if node else "HIGH"
-                    sim_users_map[user]["anomaly_flag"] = 1
-                    sim_users_map[user]["anomaly_score"] = round(
-                        sim_users_map[user]["anomaly_score"] + random.uniform(0.05, 0.15), 3
+                if user in users_map:
+                    users_map[user]["risk_tier"]   = node["risk_tier"] if node else "HIGH"
+                    users_map[user]["anomaly_flag"] = 1
+                    users_map[user]["anomaly_score"] = round(
+                        users_map[user]["anomaly_score"] + random.uniform(0.05, 0.15), 3
                     )
-                # Update vitals device record
-                if user in sim_vitals_map:
-                    v = sim_vitals_map[user]
-                    v["avg_hr"]  = round((v["avg_hr"] * 0.8 + heart_rate * 0.2), 1)
-                    v["max_hr"]  = max(v["max_hr"], heart_rate)
-                    v["avg_temp"] = round((v["avg_temp"] * 0.8 + temperature * 0.2), 1)
+                if user in vitals_map:
+                    v = vitals_map[user]
+                    v["avg_hr"]   = round(v["avg_hr"]  * 0.8 + heart_rate  * 0.2, 1)
+                    v["max_hr"]   = max(v["max_hr"],  heart_rate)
+                    v["avg_temp"] = round(v["avg_temp"] * 0.8 + temperature * 0.2, 1)
                     v["max_temp"] = max(v["max_temp"], temperature)
                     v["high_hr_count"]      += 1
                     v["dual_anomaly_count"] += 1
@@ -641,58 +884,48 @@ async def websocket_live(websocket: WebSocket):
                         v["fever_count"] += 1
                     v["alert"]          = True
                     v["alert_severity"] = "CRITICAL"
-                sim_alerts.append({
-                    "alert_type":         "vitals_anomaly",
-                    "severity":           "HIGH",
-                    "entity_id":          user,
-                    "entity_type":        "user",
-                    "description":        f"Vitals spike: HR={heart_rate} bpm, Temp={temperature}°C",
+                alerts.append({
+                    "alert_type": "vitals_anomaly", "severity": "HIGH",
+                    "entity_id": user, "entity_type": "user",
+                    "description": f"Vitals spike: HR={heart_rate} bpm, Temp={temperature}°C",
                     "recommended_action": "Immediate assessment required",
-                    "geo4":               sim_users_map.get(user, {}).get("geo4"),
+                    "geo4": users_map.get(user, {}).get("geo4"),
                 })
-                anomaly_count += 1
-                alert_count   += 1
-                event_data = {
-                    "user_id":     user,
-                    "heart_rate":  heart_rate,
-                    "temperature": temperature,
-                }
+                _sim_state["anomaly_count"] += 1
+                _sim_state["alert_count"]   += 1
+                event_data = {"user_id": user, "heart_rate": heart_rate, "temperature": temperature}
 
             elif event_type == "risk_update" and user_ids:
                 user = random.choice(user_ids)
-                node = next((n for n in sim_nodes if n["user_id"] == user), None)
+                node = next((n for n in nodes if n["user_id"] == user), None)
                 if node:
                     old_tier = node["risk_tier"]
                     idx      = RISK_TIERS.index(old_tier) if old_tier in RISK_TIERS else 0
                     new_tier = RISK_TIERS[min(idx + 1, 3)]
                     if old_tier != new_tier:
                         node["risk_tier"] = new_tier
-                        risk_count += 1
-                        # Sync into user profile
-                        if user in sim_users_map:
-                            sim_users_map[user]["risk_tier"]      = new_tier
-                            sim_users_map[user]["exposure_score"]  = round(
-                                min(sim_users_map[user]["exposure_score"] + random.uniform(0.03, 0.12), 1.0), 3
+                        _sim_state["risk_count"] += 1
+                        if user in users_map:
+                            users_map[user]["risk_tier"]     = new_tier
+                            users_map[user]["exposure_score"] = round(
+                                min(users_map[user]["exposure_score"] + random.uniform(0.03, 0.12), 1.0), 3
                             )
-                        sim_alerts.append({
-                            "alert_type":         "risk_escalation",
-                            "severity":           "HIGH" if new_tier == "CRITICAL" else "MEDIUM",
-                            "entity_id":          user,
-                            "entity_type":        "user",
-                            "description":        f"Risk escalated: {old_tier} → {new_tier} for {user}",
+                        alerts.append({
+                            "alert_type": "risk_escalation",
+                            "severity": "HIGH" if new_tier == "CRITICAL" else "MEDIUM",
+                            "entity_id": user, "entity_type": "user",
+                            "description": f"Risk escalated: {old_tier} → {new_tier} for {user}",
                             "recommended_action": "Quarantine recommended" if new_tier == "CRITICAL" else "Monitor closely",
-                            "geo4":               sim_users_map.get(user, {}).get("geo4"),
+                            "geo4": users_map.get(user, {}).get("geo4"),
                         })
-                        alert_count += 1
+                        _sim_state["alert_count"] += 1
                     event_data = {"user_id": user, "old_tier": old_tier, "new_tier": new_tier}
 
-            elif event_type == "new_node" and len(sim_nodes) < 150:
+            elif event_type == "new_node" and len(nodes) < 150:
                 new_id   = f"SIM{sim_counter:04d}"
                 new_tier = random.choices(RISK_TIERS, weights=[50, 30, 15, 5], k=1)[0]
-                new_node = {"user_id": new_id, "risk_tier": new_tier, "is_superspreader": False}
-                sim_nodes.append(new_node)
+                nodes.append({"user_id": new_id, "risk_tier": new_tier, "is_superspreader": False})
                 user_ids.append(new_id)
-                # Add to user profiles
                 new_user: dict = {
                     "user_id":          new_id,
                     "exposure_score":   round(random.uniform(0.1, 0.7), 3),
@@ -704,13 +937,10 @@ async def websocket_live(websocket: WebSocket):
                     "anomaly_flag":     0,
                     "anomaly_score":    round(random.uniform(-0.5, 0.2), 3),
                     "risk_tier":        new_tier,
-                    "geo4":             None,
-                    "latitude":         None,
-                    "longitude":        None,
+                    "geo4": None, "latitude": None, "longitude": None,
                 }
-                sim_users.append(new_user)
-                sim_users_map[new_id] = new_user
-                # Add vitals entry (simulated device)
+                users.append(new_user)
+                users_map[new_id] = new_user
                 new_vitals: dict = {
                     "device_id":          new_id,
                     "avg_temp":           round(random.uniform(36.4, 38.2), 1),
@@ -719,68 +949,58 @@ async def websocket_live(websocket: WebSocket):
                     "max_hr":             round(random.uniform(90.0, 130.0), 1),
                     "fever_count":        random.randint(0, 3),
                     "high_hr_count":      random.randint(0, 5),
-                    "dual_anomaly_count": 0,
-                    "lof_anomaly_count":  0,
-                    "cluster_label":      1,
-                    "cluster_name":       "Normal Profile",
-                    "battery_avg":        round(random.uniform(20.0, 95.0), 1),
-                    "geo4":               None,
-                    "alert":              new_tier in ("HIGH", "CRITICAL"),
-                    "alert_severity":     "HIGH" if new_tier == "CRITICAL" else None,
+                    "dual_anomaly_count": 0, "lof_anomaly_count": 0,
+                    "cluster_label": 1, "cluster_name": "Normal Profile",
+                    "battery_avg": round(random.uniform(20.0, 95.0), 1),
+                    "geo4": None,
+                    "alert": new_tier in ("HIGH", "CRITICAL"),
+                    "alert_severity": "HIGH" if new_tier == "CRITICAL" else None,
                     "recommended_action": "Monitor" if new_tier in ("HIGH", "CRITICAL") else None,
                 }
-                sim_vitals.append(new_vitals)
-                sim_vitals_map[new_id] = new_vitals
+                vitals.append(new_vitals)
+                vitals_map[new_id] = new_vitals
                 if len(user_ids) > 1:
                     target = random.choice(user_ids[:-1])
                     prox   = random.choice(PROXIMITIES)
-                    sim_edges.append({
-                        "source":          new_id,
-                        "target":          target,
-                        "weight":          random.randint(1, 10),
-                        "proximity":       prox,
-                        "rssi_avg":        round(random.uniform(-85.0, -45.0), 1),
-                        "shared_contacts": 0,
+                    edges.append({
+                        "source": new_id, "target": target,
+                        "weight": random.randint(1, 10), "proximity": prox,
+                        "rssi_avg": round(random.uniform(-85.0, -45.0), 1), "shared_contacts": 0,
                     })
                     edge_set.add((new_id, target))
-                sim_alerts.append({
-                    "alert_type":         "new_case",
-                    "severity":           "HIGH" if new_tier in ("HIGH", "CRITICAL") else "MEDIUM",
-                    "entity_id":          new_id,
-                    "entity_type":        "user",
-                    "description":        f"New case detected: {new_id} [Risk: {new_tier}]",
-                    "recommended_action": "Begin contact tracing",
-                    "geo4":               None,
+                alerts.append({
+                    "alert_type": "new_case",
+                    "severity": "HIGH" if new_tier in ("HIGH", "CRITICAL") else "MEDIUM",
+                    "entity_id": new_id, "entity_type": "user",
+                    "description": f"New case detected: {new_id} [Risk: {new_tier}]",
+                    "recommended_action": "Begin contact tracing", "geo4": None,
                 })
-                alert_count += 1
+                _sim_state["alert_count"] += 1
                 event_data = {"user_id": new_id, "risk_tier": new_tier}
 
-            # Cap edge list at 400 to avoid unbounded growth
-            if len(sim_edges) > 400:
-                removed = sim_edges.pop(0)
+            if len(edges) > 400:
+                removed = edges.pop(0)
                 edge_set.discard((removed["source"], removed["target"]))
-
-            # Keep alerts bounded; sort by severity for display
-            if len(sim_alerts) > 60:
-                sim_alerts[:] = sim_alerts[-60:]
+            if len(alerts) > 60:
+                _sim_state["alerts"] = alerts[-60:]
 
             payload = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "type":      event_type,
-                "event":     event_data,
+                "type":  event_type,
+                "event": event_data,
                 "state": {
-                    "nodes":         sim_nodes,
-                    "edges":         sim_edges,
-                    "anomaly_count": anomaly_count,
-                    "risk_count":    risk_count,
-                    "alert_count":   alert_count,
-                    "users":         sim_users,
-                    "vitals":        sim_vitals,
-                    "alerts":        list(reversed(sim_alerts[-40:])),
+                    "nodes":         nodes,
+                    "edges":         edges,
+                    "anomaly_count": _sim_state["anomaly_count"],
+                    "risk_count":    _sim_state["risk_count"],
+                    "alert_count":   _sim_state["alert_count"],
+                    "users":         users,
+                    "vitals":        vitals,
+                    "alerts":        list(reversed(_sim_state["alerts"][-40:])),
                 },
             }
 
-            await websocket.send_json(payload)
+            await _broadcast(payload)
             await asyncio.sleep(random.uniform(1.0, 3.0))
 
     except WebSocketDisconnect:
@@ -790,3 +1010,6 @@ async def websocket_live(websocket: WebSocket):
             await websocket.close(code=1011, reason=str(e))
         except Exception:
             pass
+    finally:
+        if websocket in _active_ws:
+            _active_ws.remove(websocket)
